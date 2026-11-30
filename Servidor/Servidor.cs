@@ -1,7 +1,33 @@
-﻿using System;
-using System.Collections.Generic;
+﻿
+// ****************************************************************
+// Práctica 07: Gestión de Versiones e Integración Continua (GitHub)
+// Proyecto: AD_PA01_2024A (Cliente / Servidor / Protocolo)
+// Archivo: Servidor.cs
+// Descripción: servidor TCP concurrente que delega los pedidos en Protocolo.ResolverPedido.
+// José Salazar
+// Fecha de realización: 30/11/2026
+// Fecha de entrega: 30/11/2026
+// Resultados:
+//  * La práctica permitió gestionar con Git y GitHub un proyecto de Visual Studio: se completó el
+//   módulo de Microsoft Learn, se clonó el repositorio AD_PA01_2024A, se creó la clase Protocolo
+//   (HazOperacion y ResolverPedido), se adaptaron el cliente y el servidor para usarla, se
+//   corrigieron los defectos del servidor y se publicaron los cambios en un repositorio propio
+//   mediante commits separados.
+// Conclusiones:
+//  * José Salazar: Concentrar HazOperacion y ResolverPedido en la clase Protocolo deja un único
+//  punto de definición del protocolo para el cliente y el servidor. Un servidor con un hilo por
+//  cliente debe sincronizar el estado compartido y capturar IOException y SocketException; de lo
+//  contrario, la desconexión de un cliente puede afectar a todo el servicio. Separar los cambios
+//  en commits distintos facilita revisarlos y revertirlos.
+// Recomendaciones:
+//  * José Salazar: Verificar con git remote -v el destino antes del primer push, porque el
+//  repositorio clonado pertenece a otro usuario y no admite escritura. Probar el cierre abrupto
+//  de un cliente además de los casos correctos. Como paso siguiente, automatizar la compilación
+//  con GitHub Actions (integración continua).
+// ****************************************************************
+using System;
+using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Net;
 using System.Net.Sockets;
@@ -11,22 +37,35 @@ namespace Servidor
 {
     class Servidor
     {
+        // Puerto utilizado para recibir conexiones de los clientes.
+        // CORRECCIÓN 1: se unificó el puerto mostrado y el utilizado por el servidor.
+        private const int PUERTO = 8080;
+
         private static TcpListener escuchador;
-        private static Dictionary<string, int> listadoClientes
-            = new Dictionary<string, int>();
+
+        // Instancia compartida del protocolo para todos los clientes.
+        // CORRECCIÓN 2: los contadores ahora están protegidos con lock en Protocolo.
+        private static readonly Protocolo.Protocolo protocolo = new Protocolo.Protocolo();
 
         static void Main(string[] args)
         {
             try
             {
-                escuchador = new TcpListener(IPAddress.Any, 8080);
+                // Inicia el servidor en todas las interfaces de red disponibles.
+                escuchador = new TcpListener(IPAddress.Any, PUERTO);
                 escuchador.Start();
-                Console.WriteLine("Servidor inició en el puerto 5000...");
+                Console.WriteLine("Servidor inició en el puerto {0}...", PUERTO);
 
+                // Acepta conexiones continuamente y crea un hilo para cada cliente.
                 while (true)
                 {
                     TcpClient cliente = escuchador.AcceptTcpClient();
-                    Console.WriteLine("Cliente conectado, puerto: {0}", cliente.Client.RemoteEndPoint.ToString());
+
+                    // CORRECCIÓN 4: obtiene la dirección de forma segura para evitar
+                    // que una desconexión interrumpa la aceptación de nuevos clientes.
+                    Console.WriteLine("Cliente conectado, puerto: {0}",
+                        ObtenerDireccion(cliente));
+
                     Thread hiloCliente = new Thread(ManipuladorCliente);
                     hiloCliente.Start(cliente);
                 }
@@ -36,16 +75,34 @@ namespace Servidor
                 Console.WriteLine("Error de socket al iniciar el servidor: " +
                     ex.Message);
             }
-            finally 
+            finally
             {
                 escuchador?.Stop();
             }
         }
 
+        // Obtiene la dirección IP y el puerto remoto del cliente.
+        private static string ObtenerDireccion(TcpClient cliente)
+        {
+            try
+            {
+                return cliente.Client.RemoteEndPoint.ToString();
+            }
+            catch (Exception)
+            {
+                return "desconocido";
+            }
+        }
+
+        // Atiende las solicitudes de un cliente durante toda su conexión.
         private static void ManipuladorCliente(object obj)
         {
             TcpClient cliente = (TcpClient)obj;
             NetworkStream flujo = null;
+
+            // Se guarda la dirección antes de que pueda cerrarse la conexión.
+            string direccionCliente = ObtenerDireccion(cliente);
+
             try
             {
                 flujo = cliente.GetStream();
@@ -53,22 +110,31 @@ namespace Servidor
                 byte[] bufferRx = new byte[1024];
                 int bytesRx;
 
+                // Lee solicitudes mientras el cliente mantenga abierta la conexión.
                 while ((bytesRx = flujo.Read(bufferRx, 0, bufferRx.Length)) > 0)
                 {
                     string mensajeRx =
                         Encoding.UTF8.GetString(bufferRx, 0, bytesRx);
+
+                    // Convierte el mensaje recibido en un objeto Pedido.
                     Pedido pedido = Pedido.Procesar(mensajeRx);
                     Console.WriteLine("Se recibio: " + pedido);
 
-                    string direccionCliente =
-                        cliente.Client.RemoteEndPoint.ToString();
-                    Respuesta respuesta = ResolverPedido(pedido, direccionCliente);
+                    // Delega la ejecución del comando a la clase Protocolo.
+                    Respuesta respuesta =
+                        protocolo.ResolverPedido(pedido, direccionCliente);
                     Console.WriteLine("Se envió: " + respuesta);
 
+                    // Envía la respuesta al cliente mediante el flujo de red.
                     bufferTx = Encoding.UTF8.GetBytes(respuesta.ToString());
                     flujo.Write(bufferTx, 0, bufferTx.Length);
                 }
-
+            }
+            catch (IOException ex)
+            {
+                // CORRECCIÓN 3: controla desconexiones abruptas sin detener el servidor.
+                Console.WriteLine("Conexión interrumpida con {0}: {1}",
+                    direccionCliente, ex.Message);
             }
             catch (SocketException ex)
             {
@@ -76,116 +142,11 @@ namespace Servidor
             }
             finally
             {
+                // Cierra los recursos aunque ocurra un error durante la comunicación.
                 flujo?.Close();
                 cliente?.Close();
+                Console.WriteLine("Cliente desconectado: {0}", direccionCliente);
             }
         }
-
-        private static Respuesta ResolverPedido(Pedido pedido, string direccionCliente)
-        {
-            Respuesta respuesta = new Respuesta
-            { Estado = "NOK", Mensaje = "Comando no reconocido" };
-
-            switch (pedido.Comando)
-            {
-                case "INGRESO":
-                    if (pedido.Parametros.Length == 2 &&
-                        pedido.Parametros[0] == "root" &&
-                        pedido.Parametros[1] == "admin20")
-                    {
-                        respuesta = new Random().Next(2) == 0
-                            ? new Respuesta 
-                            { Estado = "OK", 
-                                Mensaje = "ACCESO_CONCEDIDO" }
-                            : new Respuesta 
-                            { Estado = "NOK", 
-                                Mensaje = "ACCESO_NEGADO" };
-                    }
-                    else
-                    {
-                        respuesta.Mensaje = "ACCESO_NEGADO";
-                    }
-                    break;
-
-                case "CALCULO":
-                    if (pedido.Parametros.Length == 3)
-                    {
-                        string modelo = pedido.Parametros[0];
-                        string marca = pedido.Parametros[1];
-                        string placa = pedido.Parametros[2];
-                        if (ValidarPlaca(placa))
-                        {
-                            byte indicadorDia = ObtenerIndicadorDia(placa);
-                            respuesta = new Respuesta
-                            { Estado = "OK", 
-                                Mensaje = $"{placa} {indicadorDia}" };
-                            ContadorCliente(direccionCliente);
-                        }
-                        else
-                        {
-                            respuesta.Mensaje = "Placa no válida";
-                        }
-                    }
-                    break;
-
-                case "CONTADOR":
-                    if (listadoClientes.ContainsKey(direccionCliente))
-                    {
-                        respuesta = new Respuesta
-                        { Estado = "OK",
-                            Mensaje = listadoClientes[direccionCliente].ToString() };
-                    }
-                    else
-                    {
-                        respuesta.Mensaje = "No hay solicitudes previas";
-                    }
-                    break;
-            }
-
-            return respuesta;
-        }
-
-        private static bool ValidarPlaca(string placa)
-        {
-            return Regex.IsMatch(placa, @"^[A-Z]{3}[0-9]{4}$");
-        }
-
-        private static byte ObtenerIndicadorDia(string placa)
-        {
-            int ultimoDigito = int.Parse(placa.Substring(6, 1));
-            switch (ultimoDigito)
-            {
-                case 1: 
-                case 2: 
-                    return 0b00100000; // Lunes
-                case 3: 
-                case 4: 
-                    return 0b00010000; // Martes
-                case 5: 
-                case 6: 
-                    return 0b00001000; // Miércoles
-                case 7: 
-                case 8: 
-                    return 0b00000100; // Jueves
-                case 9: 
-                case 0: 
-                    return 0b00000010; // Viernes
-                default: 
-                    return 0;
-            }
-        }
-
-        private static void ContadorCliente(string direccionCliente)
-        {
-            if (listadoClientes.ContainsKey(direccionCliente))
-            {
-                listadoClientes[direccionCliente]++;
-            }
-            else
-            {
-                listadoClientes[direccionCliente] = 1;
-            }
-        }
-
     }
 }
